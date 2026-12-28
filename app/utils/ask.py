@@ -2739,7 +2739,9 @@ _QTY_ON = re.compile(
 # item group so the branches can share it; hard deletes stay on item_remove.
 _DISCARD = re.compile(
     r"\b(?:"
-    r"(?:toss|(?<!the )(?<!out )trash|discard|bin|dump|get rid of)\s+(?:the\s+|that\s+|those\s+|some\s+)?"
+    r"(?:toss|discard|bin|dump|get rid of)\s+(?:the\s+|that\s+|those\s+|some\s+)?"
+    # "trash" is a verb only with an object marker. "trash bags" is a product name.
+    r"|(?<!the )(?<!out )trash\s+(?:the|that|those|some|this|these|my|our)\s+"
     r"|(?:throw|toss|chuck|bin|flunk)\s+(?:out|away)\s+(?:the\s+|that\s+|those\s+|some\s+)?"
     r"|(?:ran|running|we're|we are|we’ve|we have|we|i'm|i am|i)\s+(?:all\s+)?(?:out of|out)\s+(?:the\s+|all (?:the|of)\s+)?"
     r"|(?:we’re|we are|we|i’m|i am|we|i)\s+(?:finished|used up|ate|broke)\s+(?:the\s+|all (?:the|of)\s+)?"
@@ -2747,6 +2749,19 @@ _DISCARD = re.compile(
     r"(?P<item>.+?)\s*[.!]?\s*$",
     re.I,
 )
+
+# Packaging, color, and size words are not enough to pick a grocery on their own.
+_GROCERY_GENERIC = {
+    "bag", "bags", "box", "boxes", "pack", "packs", "package", "packages",
+    "bottle", "bottles", "can", "cans", "jar", "jars", "roll", "rolls",
+    "count", "size", "sizes", "gallon", "gallons", "ounce", "ounces",
+    "pound", "pounds", "liter", "liters", "quart", "quarts",
+    "big", "small", "large", "medium", "mega", "mini", "huge", "giant",
+    "family", "value", "bulk", "extra", "super", "ultra", "soft",
+    "black", "white", "red", "blue", "green", "yellow", "brown", "pink",
+    "iced", "organic", "fresh", "original", "classic",
+    "list", "shopping", "grocery", "basket",
+}
 
 
 def _clean_stock_name(raw: str) -> str:
@@ -2782,20 +2797,45 @@ def _looks_like_command(name: str) -> bool:
     return False
 
 
+def _grocery_token_in_name(item, token: str) -> bool:
+    blob = (getattr(item, "name", None) or "").lower()
+    alts = _TOKEN_EXPAND.get(token, (token,))
+    return any(alt in blob for alt in alts)
+
+
+def _grocery_fallback_matches(q: str):
+    """Partial grocery match. A generic word such as "bags" cannot pick the item."""
+    tokens = [tok for tok in _machine_tokens(q) if len(tok) >= 3]
+    distinctive = [tok for tok in tokens if tok not in _GROCERY_GENERIC]
+    if not distinctive:
+        return []
+    candidates = {}
+    for tok in distinctive:
+        for alt in _TOKEN_EXPAND.get(tok, (tok,)):
+            if len(alt) < 3:
+                continue
+            for item in _find_items(alt, "grocery", limit=40):
+                candidates[item.id] = item
+    scored = []
+    for item in candidates.values():
+        hits = [tok for tok in tokens if _grocery_token_in_name(item, tok)]
+        distinctive_hits = [tok for tok in hits if tok not in _GROCERY_GENERIC]
+        # Color, size, and packaging words alone are not a match.
+        if not distinctive_hits:
+            continue
+        scored.append((len(hits), len(distinctive_hits), item))
+    if not scored:
+        return []
+    scored.sort(key=lambda row: (-row[0], -row[1], (row[2].name or "").lower()))
+    best = scored[0][0]
+    return [item for hits, _distinct, item in scored if hits == best][:8]
+
+
 def _match_groceries(q: str, in_place: str = ""):
     q = _trim(q, 120)
     rows = _find_items(q, "grocery", limit=8) if q else []
     if not rows and q:
-        rows = _matching_machines(q, ("grocery",))
-    if not rows and q:
-        tokens = sorted(_machine_tokens(q), key=len, reverse=True)
-        for tok in tokens:
-            if len(tok) < 4:
-                continue
-            hits = _find_items(tok, "grocery", limit=8)
-            if hits:
-                rows = hits
-                break
+        rows = _grocery_fallback_matches(q)
     if in_place:
         placed = [r for r in rows if _grocery_in_place(r, in_place)]
         if placed:
@@ -2806,10 +2846,17 @@ def _match_groceries(q: str, in_place: str = ""):
 def _parse_stock_jobs(text: str) -> list[dict]:
     raw = (text or "").strip()
     # A shopping-list sentence is not a fridge move. "toss the bananas on the
-    # grocery list" must not be read as throwing the bananas away.
-    if re.search(r"\b(?:shopping\s+list|grocery\s+list|basket)\b", raw, re.I) and not re.search(
-        rf"\b(?:{_STOCK_ROOMS})\b", raw, re.I
-    ):
+    # grocery list" must not be read as throwing the bananas away. Bare "the
+    # list" is the same request.
+    from app.utils.ask_basket_language import basket_add_args
+
+    if basket_add_args(raw):
+        return []
+    if re.search(
+        r"\b(?:shopping\s+list|grocery\s+list|basket|(?:the|my|our)\s+list)\b",
+        raw,
+        re.I,
+    ) and not re.search(rf"\b(?:{_STOCK_ROOMS})\b", raw, re.I):
         return []
     jobs = []
     rest = raw
@@ -2866,6 +2913,11 @@ def _parse_stock_jobs(text: str) -> list[dict]:
 def _stock_local_say(text: str):
     raw = (text or "").strip()
     if not raw:
+        return None
+    from app.utils.ask_basket_language import basket_add_args
+
+    # Shopping-list adds keep the words they typed. Do this before any stock match.
+    if basket_add_args(raw):
         return None
     putting = bool(re.search(r"\b(put|move|place)\b", raw, re.I) and re.search(rf"\b({_STOCK_ROOMS})\b", raw, re.I))
     if asked_to_list(raw) and not putting:
